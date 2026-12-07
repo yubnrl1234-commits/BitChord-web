@@ -36,6 +36,17 @@ const FORWARD_REQUEST_HEADER_PREFIXES = ["x-goog-", "x-youtube-"];
 // Never forwarded, whatever the caller sends.
 const BLOCKED_REQUEST_HEADERS = new Set(["cookie", "authorization"]);
 
+// Never copied from the upstream response: the body is passed through as-is,
+// so encoding/length/framing headers from upstream would be wrong or harmful.
+const DROPPED_RESPONSE_HEADERS = new Set([
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "set-cookie",
+]);
+
 function corsHeaders(extra) {
   const headers = new Headers(CORS_HEADERS);
   if (extra) {
@@ -119,7 +130,7 @@ async function handleProxy(request, url) {
 
   const responseHeaders = new Headers();
   upstream.headers.forEach((value, name) => {
-    if (name.toLowerCase() === "set-cookie") return;
+    if (DROPPED_RESPONSE_HEADERS.has(name.toLowerCase())) return;
     responseHeaders.set(name, value);
   });
   for (const name of Object.keys(CORS_HEADERS)) {
