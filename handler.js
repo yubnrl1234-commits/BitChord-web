@@ -5,7 +5,9 @@
  *   GET     /ping                 -> 204 + CORS headers
  *   OPTIONS (any path)            -> 204 CORS preflight
  *   GET     /proxy?url=<encoded>  -> proxied upstream response (allowlisted hosts)
- *   anything else                 -> 404 JSON
+ *   POST    /proxy?url=<encoded>  -> proxied upstream request with streamed body
+ *   other methods                 -> 405 JSON
+ *   unknown path                  -> 404 JSON
  */
 
 const ALLOWED_HOSTS = new Set([
@@ -14,14 +16,25 @@ const ALLOWED_HOSTS = new Set([
   "youtubei.googleapis.com",
 ]);
 
+const ALLOWED_METHODS = new Set(["GET", "POST", "OPTIONS"]);
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, Content-Type",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Range, Content-Type, X-Goog-Visitor-Id, X-Goog-Api-Format-Version, " +
+    "X-Youtube-Client-Name, X-Youtube-Client-Version",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
 };
 
-const FORWARD_REQUEST_HEADERS = ["range", "content-type", "user-agent"];
+// Always forwarded verbatim (lowercase, as Headers compares names that way).
+const FORWARD_REQUEST_HEADERS = ["content-type", "range", "user-agent"];
+
+// Forwarded by prefix; these also carry the X-Goog-/X-Youtube- client identity.
+const FORWARD_REQUEST_HEADER_PREFIXES = ["x-goog-", "x-youtube-"];
+
+// Never forwarded, whatever the caller sends.
+const BLOCKED_REQUEST_HEADERS = new Set(["cookie", "authorization"]);
 
 function corsHeaders(extra) {
   const headers = new Headers(CORS_HEADERS);
@@ -31,10 +44,10 @@ function corsHeaders(extra) {
   return headers;
 }
 
-function jsonError(status, message) {
+function jsonError(status, message, extra) {
   return new Response(JSON.stringify({ error: message }), {
     status,
-    headers: corsHeaders({ "Content-Type": "application/json" }),
+    headers: corsHeaders(Object.assign({ "Content-Type": "application/json" }, extra)),
   });
 }
 
@@ -46,6 +59,12 @@ function isAllowedHost(hostname) {
 function isGooglevideoHost(hostname) {
   const host = hostname.toLowerCase();
   return host === "googlevideo.com" || host.endsWith(".googlevideo.com");
+}
+
+function shouldForwardHeader(name) {
+  if (BLOCKED_REQUEST_HEADERS.has(name)) return false;
+  if (FORWARD_REQUEST_HEADERS.includes(name)) return true;
+  return FORWARD_REQUEST_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 async function handleProxy(request, url) {
@@ -72,19 +91,27 @@ async function handleProxy(request, url) {
   }
 
   const forwardHeaders = new Headers();
-  for (const name of FORWARD_REQUEST_HEADERS) {
-    const value = request.headers.get(name);
-    if (value !== null) forwardHeaders.set(name, value);
+  request.headers.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    if (shouldForwardHeader(lower)) forwardHeaders.set(lower, value);
+  });
+
+  const method = request.method.toUpperCase();
+  // POST bodies are streamed through untouched: no buffering, no parsing.
+  const init = {
+    method,
+    headers: forwardHeaders,
+    redirect: "follow",
+  };
+  if (method !== "GET" && method !== "HEAD" && request.body) {
+    init.body = request.body;
+    init.duplex = "half";
   }
 
   let upstream;
   try {
     // globalThis.fetch: the default export below is also named `fetch`.
-    upstream = await globalThis.fetch(target.toString(), {
-      method: "GET",
-      headers: forwardHeaders,
-      redirect: "follow",
-    });
+    upstream = await globalThis.fetch(target.toString(), init);
   } catch (err) {
     const reason = err && err.message ? err.message : "unknown error";
     return jsonError(502, "Upstream fetch failed: " + reason);
@@ -110,6 +137,12 @@ export default async function fetch(request) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
+  if (!ALLOWED_METHODS.has(method)) {
+    return jsonError(405, "Method not allowed", {
+      Allow: "GET, POST, OPTIONS",
+    });
+  }
+
   if (method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
@@ -118,7 +151,7 @@ export default async function fetch(request) {
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
 
-  if (method === "GET" && url.pathname === "/proxy") {
+  if ((method === "GET" || method === "POST") && url.pathname === "/proxy") {
     return handleProxy(request, url);
   }
 
