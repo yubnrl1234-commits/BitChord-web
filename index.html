@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Music search test</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f6f8;
+    --card: #ffffff;
+    --text: #16181d;
+    --muted: #6b7280;
+    --line: #e3e5ea;
+    --accent: #ff0033;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101216;
+      --card: #191c22;
+      --text: #f2f3f5;
+      --muted: #9aa1ac;
+      --line: #2a2f38;
+      --accent: #ff3b5c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .wrap { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  .hint { color: var(--muted); font-size: 0.85rem; margin: 0 0 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 14px;
+  }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+  input {
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    min-height: 48px;
+  }
+  input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row input { flex: 1 1 200px; }
+  button {
+    font: inherit;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent);
+    border: 0;
+    border-radius: 10px;
+    padding: 12px 20px;
+    min-height: 48px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .status {
+    margin: 0 0 14px;
+    font-size: 0.9rem;
+    word-break: break-word;
+    min-height: 1.4em;
+  }
+  .status.ok { color: #16a34a; }
+  .status.err { color: var(--accent); }
+  ol.results {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  ol.results li {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  ol.results li:last-child { border-bottom: 0; }
+  .title { font-weight: 600; }
+  .artist { color: var(--muted); font-size: 0.9rem; }
+  .empty { color: var(--muted); margin: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>YouTube Music search test</h1>
+  <p class="hint">Sends the search through the local proxy and lists parsed <code>musicShelfRenderer</code> items.</p>
+
+  <div class="card">
+    <label for="base">Proxy base URL</label>
+    <input id="base" type="url" value="http://localhost:8787" autocapitalize="off" autocomplete="off" spellcheck="false">
+  </div>
+
+  <div class="card">
+    <label for="query">Search</label>
+    <div class="row">
+      <input id="query" type="search" placeholder="Song or artist" autocapitalize="off" autocomplete="off" spellcheck="false">
+      <button id="search" type="button">Search</button>
+    </div>
+  </div>
+
+  <p id="status" class="status"></p>
+
+  <div class="card">
+    <ol id="results" class="results"></ol>
+    <p id="empty" class="empty" hidden>No results parsed</p>
+  </div>
+</div>
+
+<script>
+(function () {
+  var baseInput = document.getElementById("base");
+  var queryInput = document.getElementById("query");
+  var button = document.getElementById("search");
+  var statusEl = document.getElementById("status");
+  var resultsEl = document.getElementById("results");
+  var emptyEl = document.getElementById("empty");
+
+  var TARGET = "https://music.youtube.com/youtubei/v1/search";
+  var CONTEXT = {
+    client: { clientName: "WEB_REMIX", clientVersion: "1.20261201.01.00" }
+  };
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function textOfColumn(column) {
+    var renderer = column && column.musicResponsiveListItemFlexColumnRenderer;
+    var runs = (renderer && renderer.text && renderer.text.runs) || [];
+    var out = [];
+    for (var i = 0; i < runs.length; i++) {
+      if (runs[i] && typeof runs[i].text === "string") out.push(runs[i].text);
+    }
+    return out.join("").trim();
+  }
+
+  // Collect every musicShelfRenderer in the response, wherever it is nested.
+  function collectShelves(node, out) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) collectShelves(node[i], out);
+      return;
+    }
+    if (node.musicShelfRenderer) out.push(node.musicShelfRenderer);
+    for (var key in node) {
+      if (Object.prototype.hasOwnProperty.call(node, key)) collectShelves(node[key], out);
+    }
+  }
+
+  function parseRows(data) {
+    var shelves = [];
+    collectShelves(data, shelves);
+    var rows = [];
+    for (var s = 0; s < shelves.length; s++) {
+      var contents = (shelves[s] && shelves[s].contents) || [];
+      for (var c = 0; c < contents.length; c++) {
+        var renderer = contents[c] && contents[c].musicResponsiveListItemRenderer;
+        if (!renderer) continue;
+        var columns = renderer.flexColumns || [];
+        var title = textOfColumn(columns[0]);
+        var artist = textOfColumn(columns[1]);
+        if (!title) continue;
+        rows.push({ title: title, artist: artist || "Unknown artist" });
+      }
+    }
+    return rows;
+  }
+
+  function renderRows(rows) {
+    resultsEl.textContent = "";
+    for (var i = 0; i < rows.length; i++) {
+      var li = document.createElement("li");
+      var title = document.createElement("span");
+      title.className = "title";
+      title.textContent = rows[i].title;
+      var artist = document.createElement("span");
+      artist.className = "artist";
+      artist.textContent = rows[i].artist;
+      li.appendChild(title);
+      li.appendChild(artist);
+      resultsEl.appendChild(li);
+    }
+  }
+
+  async function search() {
+    var base = baseInput.value.trim().replace(/\/+$/, "");
+    var query = queryInput.value.trim();
+    if (!base) {
+      setStatus("Enter a proxy base URL.", "err");
+      return;
+    }
+    if (!query) {
+      setStatus("Type something to search for.", "err");
+      return;
+    }
+
+    var endpoint = base + "/proxy?url=" + encodeURIComponent(TARGET);
+    var body = { context: CONTEXT, query: query };
+
+    setStatus("Searching…");
+    emptyEl.hidden = true;
+    resultsEl.textContent = "";
+    button.disabled = true;
+
+    var response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+    } catch (err) {
+      setStatus("Request failed: " + (err && err.message ? err.message : String(err)), "err");
+      button.disabled = false;
+      return;
+    }
+
+    setStatus("HTTP " + response.status, response.ok ? "ok" : "err");
+
+    var text;
+    try {
+      text = await response.text();
+    } catch (err) {
+      setStatus("HTTP " + response.status + " — could not read body: " + (err && err.message ? err.message : String(err)), "err");
+      button.disabled = false;
+      return;
+    }
+
+    var data;
+    try {
+      data = JSON.parse(text);
+    } catch (err) {
+      setStatus("HTTP " + response.status + " — response was not JSON", "err");
+      console.log("Non-JSON response body:", text);
+      button.disabled = false;
+      return;
+    }
+
+    if (!response.ok) {
+      var message = (data && data.error) || "(no error message)";
+      setStatus("HTTP " + response.status + " — " + message, "err");
+      console.log("Error response JSON:", data);
+      button.disabled = false;
+      return;
+    }
+
+    var rows = parseRows(data);
+    renderRows(rows);
+    if (!rows.length) {
+      emptyEl.hidden = false;
+      console.log("No results parsed — raw JSON:", data);
+    }
+    button.disabled = false;
+  }
+
+  button.addEventListener("click", search);
+  queryInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      search();
+    }
+  });
+})();
+</script>
+</body>
+</html>

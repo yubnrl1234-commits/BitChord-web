@@ -1,10 +1,12 @@
 // server.js — Node 18+ adapter: node:http request/response <-> Fetch API.
 import http from "node:http";
+import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import handler from "./handler.js";
 
 const PORT = Number(process.env.PORT) || 8787;
 const HOST = "0.0.0.0";
+const INDEX_FILE = new URL("./index.html", import.meta.url);
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate",
   "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
 
@@ -22,6 +24,18 @@ function toHeaders(raw) {
 const server = http.createServer(async (req, res) => {
   let status = 500;
   try {
+    // GET / serves the test page; every other path goes to handler.js.
+    if (req.method === "GET" && req.url.split("?")[0] === "/") {
+      const html = await readFile(INDEX_FILE, "utf8");
+      status = 200;
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": Buffer.byteLength(html),
+      });
+      res.end(html);
+      return;
+    }
+
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const request = new Request("http://" + (req.headers.host || HOST + ":" + PORT) + req.url, {
       method: req.method,
