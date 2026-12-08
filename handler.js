@@ -12,6 +12,7 @@
 
 const ALLOWED_HOSTS = new Set([
   "youtube.com",
+  "www.youtube.com",
   "music.youtube.com",
   "youtubei.googleapis.com",
 ]);
@@ -22,8 +23,8 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Range, Content-Type, X-Goog-Visitor-Id, X-Goog-Api-Format-Version, " +
-    "X-Youtube-Client-Name, X-Youtube-Client-Version",
+    "Range, Content-Type, X-Proxy-User-Agent, X-Goog-Visitor-Id, " +
+    "X-Goog-Api-Format-Version, X-Youtube-Client-Name, X-Youtube-Client-Version",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
 };
 
@@ -34,7 +35,11 @@ const FORWARD_REQUEST_HEADERS = ["content-type", "range", "user-agent"];
 const FORWARD_REQUEST_HEADER_PREFIXES = ["x-goog-", "x-youtube-"];
 
 // Never forwarded, whatever the caller sends.
-const BLOCKED_REQUEST_HEADERS = new Set(["cookie", "authorization"]);
+const BLOCKED_REQUEST_HEADERS = new Set([
+  "cookie",
+  "authorization",
+  "x-proxy-user-agent",
+]);
 
 // Never copied from the upstream response: the body is passed through as-is,
 // so encoding/length/framing headers from upstream would be wrong or harmful.
@@ -106,6 +111,12 @@ async function handleProxy(request, url) {
     const lower = name.toLowerCase();
     if (shouldForwardHeader(lower)) forwardHeaders.set(lower, value);
   });
+
+  // X-Proxy-User-Agent is the caller's way to set the upstream User-Agent; the
+  // header itself is never forwarded, only its value, and it wins over any
+  // User-Agent the caller also sent.
+  const userAgentOverride = request.headers.get("x-proxy-user-agent");
+  if (userAgentOverride) forwardHeaders.set("user-agent", userAgentOverride);
 
   const method = request.method.toUpperCase();
   // POST bodies are streamed through untouched: no buffering, no parsing.

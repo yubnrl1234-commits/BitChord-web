@@ -83,12 +83,17 @@
   }
   ol.results li {
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
     padding: 12px 0;
     border-bottom: 1px solid var(--line);
   }
   ol.results li:last-child { border-bottom: 0; }
+  .info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .play { flex: 0 0 auto; min-height: 40px; padding: 8px 16px; font-size: 0.9rem; }
+  audio { display: block; width: 100%; }
   .title { font-weight: 600; }
   .subtitle { color: var(--muted); font-size: 0.9rem; }
   .videoid { color: var(--muted); font-size: 0.75rem; opacity: 0.8; }
@@ -99,7 +104,11 @@
 <body>
 <div class="wrap">
   <h1>YouTube Music search test</h1>
-  <p class="hint">Sends the search through the local proxy and lists parsed <code>musicShelfRenderer</code> items.</p>
+  <p class="hint">Sends the search through the local proxy and lists parsed <code>musicResponsiveListItemRenderer</code> items.</p>
+
+  <div class="card">
+    <audio id="player" controls></audio>
+  </div>
 
   <div class="card">
     <label for="base">Proxy base URL</label>
@@ -132,10 +141,28 @@
   var resultsEl = document.getElementById("results");
   var emptyEl = document.getElementById("empty");
   var countEl = document.getElementById("count");
+  var player = document.getElementById("player");
 
   var TARGET = "https://music.youtube.com/youtubei/v1/search";
   var CONTEXT = {
     client: { clientName: "WEB_REMIX", clientVersion: "1.20261201.01.00" }
+  };
+
+  var PLAYER_URL = "https://www.youtube.com/youtubei/v1/player";
+  var PLAYER_USER_AGENT = "com.google.android.apps.youtube.vr.oculus/1.60.19 " +
+    "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+  var PLAYER_CONTEXT = {
+    client: {
+      clientName: "ANDROID_VR",
+      clientVersion: "1.60.19",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      osName: "Android",
+      osVersion: "12L",
+      androidSdkVersion: 32,
+      hl: "en",
+      gl: "IN"
+    }
   };
 
   function setStatus(text, kind) {
@@ -195,30 +222,150 @@
     return rows;
   }
 
+  function appendPlayButton(li, videoId) {
+    var playButton = document.createElement("button");
+    playButton.type = "button";
+    playButton.className = "play";
+    playButton.textContent = "Play";
+    playButton.addEventListener("click", function () {
+      playTrack(videoId, playButton);
+    });
+    li.appendChild(playButton);
+  }
+
   function renderRows(rows) {
     resultsEl.textContent = "";
     countEl.textContent = rows.length + (rows.length === 1 ? " result" : " results");
     countEl.hidden = rows.length === 0;
     for (var i = 0; i < rows.length; i++) {
       var li = document.createElement("li");
+      var info = document.createElement("div");
+      info.className = "info";
       var title = document.createElement("span");
       title.className = "title";
       title.textContent = rows[i].title;
-      li.appendChild(title);
+      info.appendChild(title);
       if (rows[i].subtitle) {
         var subtitle = document.createElement("span");
         subtitle.className = "subtitle";
         subtitle.textContent = rows[i].subtitle;
-        li.appendChild(subtitle);
+        info.appendChild(subtitle);
       }
       if (rows[i].videoId) {
         var videoId = document.createElement("span");
         videoId.className = "videoid";
         videoId.textContent = rows[i].videoId;
-        li.appendChild(videoId);
+        info.appendChild(videoId);
       }
+      li.appendChild(info);
+      if (rows[i].videoId) appendPlayButton(li, rows[i].videoId);
       resultsEl.appendChild(li);
     }
+  }
+
+  async function playTrack(videoId, playButton) {
+    var base = baseInput.value.trim().replace(/\/+$/, "");
+    if (!base) {
+      setStatus("Enter a proxy base URL.", "err");
+      return;
+    }
+
+    var endpoint = base + "/proxy?url=" + encodeURIComponent(PLAYER_URL);
+    var body = {
+      videoId: videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      context: PLAYER_CONTEXT
+    };
+
+    setStatus("Loading " + videoId + "…");
+    playButton.disabled = true;
+
+    var response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Proxy-User-Agent": PLAYER_USER_AGENT,
+          "X-Youtube-Client-Name": "28",
+          "X-Youtube-Client-Version": "1.60.19"
+        },
+        body: JSON.stringify(body)
+      });
+    } catch (err) {
+      setStatus("Player request failed: " + (err && err.message ? err.message : String(err)), "err");
+      playButton.disabled = false;
+      return;
+    }
+
+    var text;
+    try {
+      text = await response.text();
+    } catch (err) {
+      setStatus("HTTP " + response.status + " — could not read body: " + (err && err.message ? err.message : String(err)), "err");
+      playButton.disabled = false;
+      return;
+    }
+
+    var data;
+    try {
+      data = JSON.parse(text);
+    } catch (err) {
+      setStatus("HTTP " + response.status + " — response was not JSON", "err");
+      console.log("Non-JSON player response body:", text);
+      playButton.disabled = false;
+      return;
+    }
+
+    var playability = (data && data.playabilityStatus) || {};
+    console.log("playabilityStatus:", playability);
+    var head = "playabilityStatus: " + (playability.status || "(none)") +
+      (playability.reason ? " — " + playability.reason : "");
+
+    if (!response.ok) {
+      var message = (data && data.error) || "request failed";
+      setStatus("HTTP " + response.status + " — " + message, "err");
+      playButton.disabled = false;
+      return;
+    }
+
+    var formats = (data.streamingData && data.streamingData.adaptiveFormats) || [];
+    var signatureCipherCount = 0;
+    var best = null;
+    for (var i = 0; i < formats.length; i++) {
+      var format = formats[i] || {};
+      if (format.signatureCipher) signatureCipherCount++;
+      if (typeof format.mimeType !== "string" || format.mimeType.indexOf("audio/") !== 0) continue;
+      if (!format.url) continue;
+      if (!best || (format.bitrate || 0) > (best.bitrate || 0)) best = format;
+    }
+
+    if (!best) {
+      setStatus(head + " · No direct audio URL (" + signatureCipherCount +
+        (signatureCipherCount === 1 ? " format had" : " formats had") + " signatureCipher)", "err");
+      playButton.disabled = false;
+      return;
+    }
+
+    player.src = best.url;
+    var chosen = best.mimeType + " @ " + best.bitrate + " bps";
+    setStatus(head + " · " + chosen, "ok");
+
+    try {
+      var started = player.play();
+      if (started && typeof started.catch === "function") {
+        started.catch(function (err) {
+          setStatus(head + " · " + chosen + " · play() rejected: " +
+            (err && err.message ? err.message : String(err)), "err");
+        });
+      }
+    } catch (err) {
+      setStatus(head + " · " + chosen + " · play() failed: " +
+        (err && err.message ? err.message : String(err)), "err");
+    }
+
+    playButton.disabled = false;
   }
 
   async function search() {
@@ -293,6 +440,13 @@
     }
     button.disabled = false;
   }
+
+  player.addEventListener("error", function () {
+    var error = player.error;
+    var code = error ? error.code : "unknown";
+    var detail = error && error.message ? " — " + error.message : "";
+    setStatus("Audio error: code " + code + detail, "err");
+  });
 
   button.addEventListener("click", search);
   queryInput.addEventListener("keydown", function (event) {
