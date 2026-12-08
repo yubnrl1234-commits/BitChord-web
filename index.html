@@ -13,6 +13,7 @@
     --muted: #6b7280;
     --line: #e3e5ea;
     --accent: #ff0033;
+    --playing: #fff1f4;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -22,6 +23,7 @@
       --muted: #9aa1ac;
       --line: #2a2f38;
       --accent: #ff3b5c;
+      --playing: #2a1a20;
     }
   }
   * { box-sizing: border-box; }
@@ -87,16 +89,17 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 0;
+    padding: 12px 8px;
     border-bottom: 1px solid var(--line);
+    border-radius: 8px;
   }
   ol.results li:last-child { border-bottom: 0; }
+  ol.results li.playing { background: var(--playing); }
   .info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .play { flex: 0 0 auto; min-height: 40px; padding: 8px 16px; font-size: 0.9rem; }
   audio { display: block; width: 100%; }
-  .title { font-weight: 600; }
-  .subtitle { color: var(--muted); font-size: 0.9rem; }
-  .videoid { color: var(--muted); font-size: 0.75rem; opacity: 0.8; }
+  .title { font-weight: 600; word-break: break-word; }
+  .subtitle { color: var(--muted); font-size: 0.85rem; }
   .count { color: var(--muted); font-size: 0.85rem; margin: 0 0 8px; }
   .empty { color: var(--muted); margin: 0; }
 </style>
@@ -104,15 +107,15 @@
 <body>
 <div class="wrap">
   <h1>YouTube Music search test</h1>
-  <p class="hint">Sends the search through the local proxy and lists parsed <code>musicResponsiveListItemRenderer</code> items.</p>
+  <p class="hint">Searches and streams through the extractor service.</p>
 
   <div class="card">
-    <audio id="player" controls></audio>
+    <label for="extractor">Extractor URL</label>
+    <input id="extractor" type="url" value="http://localhost:8788" autocapitalize="off" autocomplete="off" spellcheck="false">
   </div>
 
   <div class="card">
-    <label for="base">Proxy base URL</label>
-    <input id="base" type="url" value="http://localhost:8787" autocapitalize="off" autocomplete="off" spellcheck="false">
+    <audio id="player" controls></audio>
   </div>
 
   <div class="card">
@@ -128,13 +131,13 @@
   <div class="card">
     <p id="count" class="count" hidden></p>
     <ol id="results" class="results"></ol>
-    <p id="empty" class="empty" hidden>No results parsed</p>
+    <p id="empty" class="empty" hidden>No results</p>
   </div>
 </div>
 
 <script>
 (function () {
-  var baseInput = document.getElementById("base");
+  var extractorInput = document.getElementById("extractor");
   var queryInput = document.getElementById("query");
   var button = document.getElementById("search");
   var statusEl = document.getElementById("status");
@@ -143,236 +146,167 @@
   var countEl = document.getElementById("count");
   var player = document.getElementById("player");
 
-  var TARGET = "https://music.youtube.com/youtubei/v1/search";
-  var CONTEXT = {
-    client: { clientName: "WEB_REMIX", clientVersion: "1.20261201.01.00" }
-  };
-
-  var PLAYER_URL = "https://www.youtube.com/youtubei/v1/player";
-  var PLAYER_USER_AGENT = "com.google.android.apps.youtube.vr.oculus/1.60.19 " +
-    "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-  var PLAYER_CONTEXT = {
-    client: {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.60.19",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      osName: "Android",
-      osVersion: "12L",
-      androidSdkVersion: 32,
-      hl: "en",
-      gl: "IN"
-    }
-  };
+  var playingRow = null;
 
   function setStatus(text, kind) {
     statusEl.textContent = text;
     statusEl.className = "status" + (kind ? " " + kind : "");
   }
 
-  // title = the first run of flexColumns[0]
-  function titleOfColumn(column) {
-    var renderer = column && column.musicResponsiveListItemFlexColumnRenderer;
-    var runs = (renderer && renderer.text && renderer.text.runs) || [];
-    var first = runs[0];
-    return first && typeof first.text === "string" ? first.text.trim() : "";
+  function extractorBase() {
+    return extractorInput.value.trim().replace(/\/+$/, "");
   }
 
-  // subtitle = every run of flexColumns[1], joined (type, artist, album, duration)
-  function textOfColumn(column) {
-    var renderer = column && column.musicResponsiveListItemFlexColumnRenderer;
-    var runs = (renderer && renderer.text && renderer.text.runs) || [];
-    var out = [];
-    for (var i = 0; i < runs.length; i++) {
-      if (runs[i] && typeof runs[i].text === "string") out.push(runs[i].text);
-    }
-    return out.join("").trim();
+  function formatDuration(seconds) {
+    var total = Number(seconds);
+    if (!isFinite(total) || total < 0) return "";
+    total = Math.floor(total);
+    var minutes = Math.floor(total / 60);
+    var secs = total % 60;
+    return minutes + ":" + (secs < 10 ? "0" + secs : String(secs));
   }
 
-  // Collect every musicResponsiveListItemRenderer in the JSON, at any depth.
-  function collectItems(node, out) {
-    if (!node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      for (var i = 0; i < node.length; i++) collectItems(node[i], out);
-      return;
-    }
-    if (node.musicResponsiveListItemRenderer) out.push(node.musicResponsiveListItemRenderer);
-    for (var key in node) {
-      if (Object.prototype.hasOwnProperty.call(node, key)) collectItems(node[key], out);
-    }
+  function subtitleOf(row) {
+    var parts = [];
+    if (row.artist) parts.push(row.artist);
+    var duration = formatDuration(row.durationSeconds);
+    if (duration) parts.push(duration);
+    return parts.join(" · ");
   }
 
-  function parseRows(data) {
-    var items = [];
-    collectItems(data, items);
-    var rows = [];
-    for (var i = 0; i < items.length; i++) {
-      var renderer = items[i] || {};
-      var columns = renderer.flexColumns || [];
-      var title = titleOfColumn(columns[0]);
-      if (!title) continue;
-      var playlistItemData = renderer.playlistItemData;
-      var videoId = (playlistItemData && playlistItemData.videoId) || "";
-      rows.push({
-        title: title,
-        subtitle: textOfColumn(columns[1]),
-        videoId: videoId
-      });
-    }
-    return rows;
+  function highlight(row) {
+    if (playingRow) playingRow.classList.remove("playing");
+    playingRow = row;
+    if (playingRow) playingRow.classList.add("playing");
   }
 
-  function appendPlayButton(li, videoId) {
-    var playButton = document.createElement("button");
-    playButton.type = "button";
-    playButton.className = "play";
-    playButton.textContent = "Play";
-    playButton.addEventListener("click", function () {
-      playTrack(videoId, playButton);
-    });
-    li.appendChild(playButton);
-  }
-
-  function renderRows(rows) {
-    resultsEl.textContent = "";
-    countEl.textContent = rows.length + (rows.length === 1 ? " result" : " results");
-    countEl.hidden = rows.length === 0;
-    for (var i = 0; i < rows.length; i++) {
-      var li = document.createElement("li");
-      var info = document.createElement("div");
-      info.className = "info";
-      var title = document.createElement("span");
-      title.className = "title";
-      title.textContent = rows[i].title;
-      info.appendChild(title);
-      if (rows[i].subtitle) {
-        var subtitle = document.createElement("span");
-        subtitle.className = "subtitle";
-        subtitle.textContent = rows[i].subtitle;
-        info.appendChild(subtitle);
-      }
-      if (rows[i].videoId) {
-        var videoId = document.createElement("span");
-        videoId.className = "videoid";
-        videoId.textContent = rows[i].videoId;
-        info.appendChild(videoId);
-      }
-      li.appendChild(info);
-      if (rows[i].videoId) appendPlayButton(li, rows[i].videoId);
-      resultsEl.appendChild(li);
-    }
-  }
-
-  async function playTrack(videoId, playButton) {
-    var base = baseInput.value.trim().replace(/\/+$/, "");
-    if (!base) {
-      setStatus("Enter a proxy base URL.", "err");
-      return;
-    }
-
-    var endpoint = base + "/proxy?url=" + encodeURIComponent(PLAYER_URL);
-    var body = {
-      videoId: videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-      context: PLAYER_CONTEXT
-    };
-
-    setStatus("Loading " + videoId + "…");
-    playButton.disabled = true;
-
-    var response;
-    try {
-      response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Proxy-User-Agent": PLAYER_USER_AGENT,
-          "X-Youtube-Client-Name": "28",
-          "X-Youtube-Client-Version": "1.60.19"
-        },
-        body: JSON.stringify(body)
-      });
-    } catch (err) {
-      setStatus("Player request failed: " + (err && err.message ? err.message : String(err)), "err");
-      playButton.disabled = false;
-      return;
-    }
-
+  async function errorText(response) {
     var text;
     try {
       text = await response.text();
     } catch (err) {
-      setStatus("HTTP " + response.status + " — could not read body: " + (err && err.message ? err.message : String(err)), "err");
+      return "HTTP " + response.status;
+    }
+    try {
+      var data = JSON.parse(text);
+      if (data && typeof data.error === "string" && data.error) {
+        return "HTTP " + response.status + " — " + data.error;
+      }
+    } catch (err) {
+      // not JSON
+    }
+    return "HTTP " + response.status + (text ? " — " + text : "");
+  }
+
+  async function playTrack(row, playButton) {
+    var base = extractorBase();
+    if (!base) {
+      setStatus("Enter an extractor URL.", "err");
+      return;
+    }
+
+    setStatus("Loading " + row.title + "…");
+    playButton.disabled = true;
+
+    var response;
+    try {
+      response = await fetch(base + "/stream?id=" + encodeURIComponent(row.videoId));
+    } catch (err) {
+      setStatus("Unavailable, try another track — " + (err && err.message ? err.message : String(err)), "err");
+      playButton.disabled = false;
+      return;
+    }
+
+    if (!response.ok) {
+      setStatus("Unavailable, try another track — " + (await errorText(response)), "err");
       playButton.disabled = false;
       return;
     }
 
     var data;
     try {
-      data = JSON.parse(text);
+      data = await response.json();
     } catch (err) {
-      setStatus("HTTP " + response.status + " — response was not JSON", "err");
-      console.log("Non-JSON player response body:", text);
+      setStatus("Unavailable, try another track — response was not JSON", "err");
       playButton.disabled = false;
       return;
     }
 
-    var playability = (data && data.playabilityStatus) || {};
-    console.log("playabilityStatus:", playability);
-    var head = "playabilityStatus: " + (playability.status || "(none)") +
-      (playability.reason ? " — " + playability.reason : "");
-
-    if (!response.ok) {
-      var message = (data && data.error) || "request failed";
-      setStatus("HTTP " + response.status + " — " + message, "err");
+    if (!data || typeof data.url !== "string" || !data.url) {
+      setStatus("Unavailable, try another track — no stream URL returned", "err");
       playButton.disabled = false;
       return;
     }
 
-    var formats = (data.streamingData && data.streamingData.adaptiveFormats) || [];
-    var signatureCipherCount = 0;
-    var best = null;
-    for (var i = 0; i < formats.length; i++) {
-      var format = formats[i] || {};
-      if (format.signatureCipher) signatureCipherCount++;
-      if (typeof format.mimeType !== "string" || format.mimeType.indexOf("audio/") !== 0) continue;
-      if (!format.url) continue;
-      if (!best || (format.bitrate || 0) > (best.bitrate || 0)) best = format;
-    }
-
-    if (!best) {
-      setStatus(head + " · No direct audio URL (" + signatureCipherCount +
-        (signatureCipherCount === 1 ? " format had" : " formats had") + " signatureCipher)", "err");
-      playButton.disabled = false;
-      return;
-    }
-
-    player.src = best.url;
-    var chosen = best.mimeType + " @ " + best.bitrate + " bps";
-    setStatus(head + " · " + chosen, "ok");
+    player.src = data.url;
+    highlight(row.element);
+    setStatus("Playing: " + row.title + " · " + data.mimeType + " · " + data.bitrate, "ok");
 
     try {
       var started = player.play();
       if (started && typeof started.catch === "function") {
         started.catch(function (err) {
-          setStatus(head + " · " + chosen + " · play() rejected: " +
-            (err && err.message ? err.message : String(err)), "err");
+          setStatus("Playback blocked — " + (err && err.message ? err.message : String(err)), "err");
         });
       }
     } catch (err) {
-      setStatus(head + " · " + chosen + " · play() failed: " +
-        (err && err.message ? err.message : String(err)), "err");
+      setStatus("Playback blocked — " + (err && err.message ? err.message : String(err)), "err");
     }
 
     playButton.disabled = false;
   }
 
+  function renderRows(rows) {
+    resultsEl.textContent = "";
+    playingRow = null;
+    countEl.textContent = rows.length + (rows.length === 1 ? " result" : " results");
+    countEl.hidden = false;
+    emptyEl.hidden = rows.length !== 0;
+
+    for (var i = 0; i < rows.length; i++) {
+      var item = rows[i];
+      var li = document.createElement("li");
+
+      var info = document.createElement("div");
+      info.className = "info";
+
+      var title = document.createElement("span");
+      title.className = "title";
+      title.textContent = item.title;
+      info.appendChild(title);
+
+      var subtitleText = subtitleOf(item);
+      if (subtitleText) {
+        var subtitle = document.createElement("span");
+        subtitle.className = "subtitle";
+        subtitle.textContent = subtitleText;
+        info.appendChild(subtitle);
+      }
+
+      li.appendChild(info);
+
+      var playButton = document.createElement("button");
+      playButton.type = "button";
+      playButton.className = "play";
+      playButton.textContent = "Play";
+      li.appendChild(playButton);
+
+      item.element = li;
+      (function (row, control) {
+        control.addEventListener("click", function () {
+          playTrack(row, control);
+        });
+      })(item, playButton);
+
+      resultsEl.appendChild(li);
+    }
+  }
+
   async function search() {
-    var base = baseInput.value.trim().replace(/\/+$/, "");
+    var base = extractorBase();
     var query = queryInput.value.trim();
     if (!base) {
-      setStatus("Enter a proxy base URL.", "err");
+      setStatus("Enter an extractor URL.", "err");
       return;
     }
     if (!query) {
@@ -380,72 +314,61 @@
       return;
     }
 
-    var endpoint = base + "/proxy?url=" + encodeURIComponent(TARGET);
-    var body = { context: CONTEXT, query: query };
-
     setStatus("Searching…");
-    emptyEl.hidden = true;
-    countEl.hidden = true;
-    countEl.textContent = "";
-    resultsEl.textContent = "";
     button.disabled = true;
 
     var response;
     try {
-      response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
+      response = await fetch(base + "/search?q=" + encodeURIComponent(query));
     } catch (err) {
-      setStatus("Request failed: " + (err && err.message ? err.message : String(err)), "err");
+      setStatus("Search failed — " + (err && err.message ? err.message : String(err)), "err");
       button.disabled = false;
       return;
     }
 
-    setStatus("HTTP " + response.status, response.ok ? "ok" : "err");
-
-    var text;
-    try {
-      text = await response.text();
-    } catch (err) {
-      setStatus("HTTP " + response.status + " — could not read body: " + (err && err.message ? err.message : String(err)), "err");
+    if (!response.ok) {
+      setStatus("Search failed — " + (await errorText(response)), "err");
       button.disabled = false;
       return;
     }
 
     var data;
     try {
-      data = JSON.parse(text);
+      data = await response.json();
     } catch (err) {
-      setStatus("HTTP " + response.status + " — response was not JSON", "err");
-      console.log("Non-JSON response body:", text);
+      setStatus("Search failed — response was not JSON", "err");
       button.disabled = false;
       return;
     }
 
-    if (!response.ok) {
-      var message = (data && data.error) || "(no error message)";
-      setStatus("HTTP " + response.status + " — " + message, "err");
-      console.log("Error response JSON:", data);
+    if (!Array.isArray(data)) {
+      setStatus("Search failed — unexpected response", "err");
       button.disabled = false;
       return;
     }
 
-    var rows = parseRows(data);
+    var rows = [];
+    for (var i = 0; i < data.length; i++) {
+      var entry = data[i];
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.videoId !== "string" || !entry.videoId) continue;
+      rows.push({
+        title: typeof entry.title === "string" && entry.title ? entry.title : entry.videoId,
+        artist: typeof entry.artist === "string" ? entry.artist : "",
+        videoId: entry.videoId,
+        durationSeconds: entry.durationSeconds
+      });
+    }
+
     renderRows(rows);
-    if (!rows.length) {
-      emptyEl.hidden = false;
-      console.log("No results parsed — raw JSON:", data);
-    }
+    setStatus(rows.length + (rows.length === 1 ? " result" : " results"),
+      rows.length ? "ok" : "err");
     button.disabled = false;
   }
 
   player.addEventListener("error", function () {
     var error = player.error;
-    var code = error ? error.code : "unknown";
-    var detail = error && error.message ? " — " + error.message : "";
-    setStatus("Audio error: code " + code + detail, "err");
+    setStatus("Audio error: code " + (error ? error.code : "unknown"), "err");
   });
 
   button.addEventListener("click", search);
