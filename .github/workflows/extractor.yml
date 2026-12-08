@@ -1,0 +1,40 @@
+name: Build extractor
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extractor/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build fat jar
+        working-directory: extractor
+        run: ./gradlew shadowJar --no-daemon
+
+      - name: Publish extractor.jar to GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view extractor-latest >/dev/null 2>&1; then
+            gh release create extractor-latest \
+              --title "extractor-latest" \
+              --notes "Latest build of extractor/build/libs/extractor.jar"
+          fi
+          gh release upload extractor-latest extractor/build/libs/extractor.jar --clobber
