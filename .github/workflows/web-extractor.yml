@@ -1,0 +1,54 @@
+name: Web extractor
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web-extractor/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build browser distribution
+        working-directory: web-extractor
+        run: ./gradlew wasmJsBrowserDistribution --no-daemon
+
+      - name: Stage distribution
+        working-directory: web-extractor
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          cp -R build/dist/wasmJs/productionExecutable/. dist/
+          ls -la dist
+
+      - name: Zip distribution
+        working-directory: web-extractor
+        run: |
+          cd dist
+          zip -r ../web-extractor.zip .
+
+      - name: Publish to the web-extractor-latest release
+        working-directory: web-extractor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view web-extractor-latest >/dev/null 2>&1; then
+            gh release upload web-extractor-latest web-extractor.zip --clobber
+          else
+            gh release create web-extractor-latest web-extractor.zip \
+              --title "web-extractor latest" \
+              --notes "Automatic build of the Kotlin/Wasm extractor spike."
+          fi

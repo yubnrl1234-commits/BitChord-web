@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wasm extractor spike</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f6f8;
+    --card: #ffffff;
+    --text: #16181d;
+    --muted: #6b7280;
+    --line: #e3e5ea;
+    --accent: #ff0033;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101216;
+      --card: #191c22;
+      --text: #f2f3f5;
+      --muted: #9aa1ac;
+      --line: #2a2f38;
+      --accent: #ff3b5c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .wrap { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 1.15rem; margin: 0 0 4px; }
+  .hint { color: var(--muted); font-size: 0.8rem; margin: 0 0 16px; word-break: break-word; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 14px;
+  }
+  input {
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    min-height: 48px;
+  }
+  input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row input { flex: 1 1 200px; }
+  button {
+    font: inherit;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent);
+    border: 0;
+    border-radius: 10px;
+    padding: 12px 20px;
+    min-height: 48px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.6; cursor: default; }
+  .status {
+    margin: 0 0 14px;
+    font-size: 0.9rem;
+    word-break: break-word;
+    min-height: 1.4em;
+  }
+  .status.ok { color: #16a34a; }
+  .status.err { color: var(--accent); }
+  ol.results { list-style: none; margin: 0; padding: 0; }
+  ol.results li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  ol.results li:last-child { border-bottom: 0; }
+  .info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .title { font-weight: 600; word-break: break-word; }
+  .artist { color: var(--muted); font-size: 0.85rem; }
+  .play { flex: 0 0 auto; min-height: 40px; padding: 8px 16px; font-size: 0.9rem; }
+  audio { display: block; width: 100%; }
+  .count { color: var(--muted); font-size: 0.85rem; margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>NewPipeExtractor-KMP on Kotlin/Wasm</h1>
+  <p class="hint">Search runs in the browser; every extractor request goes through the Node proxy at <span id="proxy">http://localhost:8787</span>.</p>
+
+  <div class="card">
+    <div class="row">
+      <input id="query" type="search" placeholder="Song or artist" autocapitalize="off" autocomplete="off" spellcheck="false">
+      <button id="search" type="button">Search</button>
+    </div>
+  </div>
+
+  <p id="status" class="status">Loading wasm…</p>
+
+  <div class="card">
+    <p id="count" class="count" hidden></p>
+    <ol id="results" class="results"></ol>
+    <div><audio id="player" controls></audio></div>
+  </div>
+</div>
+
+<script src="./wx.js"></script>
+<script>
+(function () {
+  if (typeof window.PROXY_BASE === "string" && window.PROXY_BASE) {
+    document.getElementById("proxy").textContent = window.PROXY_BASE;
+  }
+
+  var queryInput = document.getElementById("query");
+  var button = document.getElementById("search");
+  var statusEl = document.getElementById("status");
+  var resultsEl = document.getElementById("results");
+  var countEl = document.getElementById("count");
+  var player = document.getElementById("player");
+  // The UMD bundle sets window.wx to the wasm module (a thenable while it loads).
+  var rawWx = window.wx;
+  var modulePromise = null;
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.className = "status" + (kind ? " " + kind : "");
+  }
+
+  function errorText(data) {
+    if (data && typeof data.error === "string" && data.error) return data.error;
+    return "request failed";
+  }
+
+  // The wasm module is loaded asynchronously; wait for its exports.
+  function loadModule() {
+    if (!modulePromise) {
+      modulePromise = (async function () {
+        if (!rawWx) throw new Error("window.wx is not available");
+        return (typeof rawWx.then === "function") ? await rawWx : rawWx;
+      })();
+    }
+    return modulePromise;
+  }
+
+  // Kotlin/Wasm 2.1.x cannot export suspend functions, so the module delivers its result
+  // to a callback. Wrap that in a Promise for the page (and for window.wx).
+  function callWx(name, arg) {
+    return loadModule().then(function (module) {
+      return new Promise(function (resolve, reject) {
+        try {
+          module[name](arg, function (text) {
+            resolve(typeof text === "string" ? text : String(text));
+          });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  }
+
+  window.wx = {
+    search: function (query) { return callWx("search", query); },
+    stream: function (id) { return callWx("stream", id); }
+  };
+
+  function parseJson(text) {
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function playTrack(item, button) {
+    button.disabled = true;
+    setStatus("Loading " + item.title + "…");
+    var text;
+    try {
+      text = await callWx("stream", item.videoId);
+    } catch (err) {
+      setStatus("Unavailable, try another track — " + (err && err.message ? err.message : String(err)), "err");
+      button.disabled = false;
+      return;
+    }
+    var data = parseJson(text);
+    if (!data) {
+      setStatus("Unavailable, try another track — unexpected response", "err");
+      button.disabled = false;
+      return;
+    }
+    if (data.error) {
+      setStatus("Unavailable, try another track — " + data.error, "err");
+      button.disabled = false;
+      return;
+    }
+    player.src = data.url;
+    setStatus("Playing: " + item.title + " · " + data.mimeType + " · " + data.bitrate, "ok");
+    try {
+      var started = player.play();
+      if (started && typeof started.catch === "function") {
+        started.catch(function (err) {
+          setStatus("Playback blocked — " + (err && err.message ? err.message : String(err)), "err");
+        });
+      }
+    } catch (err) {
+      setStatus("Playback blocked — " + (err && err.message ? err.message : String(err)), "err");
+    }
+    button.disabled = false;
+  }
+
+  function renderRows(rows) {
+    resultsEl.textContent = "";
+    countEl.textContent = rows.length + (rows.length === 1 ? " result" : " results");
+    countEl.hidden = false;
+    for (var i = 0; i < rows.length; i++) {
+      var item = rows[i];
+      var li = document.createElement("li");
+
+      var info = document.createElement("div");
+      info.className = "info";
+      var title = document.createElement("span");
+      title.className = "title";
+      title.textContent = item.title || "(untitled)";
+      info.appendChild(title);
+      if (item.artist) {
+        var artist = document.createElement("span");
+        artist.className = "artist";
+        artist.textContent = item.artist;
+        info.appendChild(artist);
+      }
+      li.appendChild(info);
+
+      var playButton = document.createElement("button");
+      playButton.type = "button";
+      playButton.className = "play";
+      playButton.textContent = "Play";
+      (function (row, control) {
+        control.addEventListener("click", function () {
+          playTrack(row, control);
+        });
+      })(item, playButton);
+      li.appendChild(playButton);
+
+      resultsEl.appendChild(li);
+    }
+  }
+
+  async function search() {
+    var query = queryInput.value.trim();
+    if (!query) {
+      setStatus("Type something to search for.", "err");
+      return;
+    }
+    button.disabled = true;
+    setStatus("Searching…");
+
+    var text;
+    try {
+      text = await callWx("search", query);
+    } catch (err) {
+      setStatus("Search failed — " + (err && err.message ? err.message : String(err)), "err");
+      button.disabled = false;
+      return;
+    }
+
+    var data = parseJson(text);
+    if (!data) {
+      setStatus("Search failed — response was not JSON: " + String(text).slice(0, 200), "err");
+      button.disabled = false;
+      return;
+    }
+    if (!Array.isArray(data)) {
+      setStatus("Search failed — " + errorText(data), "err");
+      button.disabled = false;
+      return;
+    }
+
+    renderRows(data);
+    setStatus(data.length + (data.length === 1 ? " result" : " results"), data.length ? "ok" : "err");
+    button.disabled = false;
+  }
+
+  player.addEventListener("error", function () {
+    var error = player.error;
+    setStatus("Audio error: code " + (error ? error.code : "unknown"), "err");
+  });
+
+  button.addEventListener("click", search);
+  queryInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      search();
+    }
+  });
+
+  loadModule().then(function () {
+    setStatus("Ready. Search something.", "ok");
+  }).catch(function (err) {
+    setStatus("Wasm failed to load: " + (err && err.message ? err.message : String(err)), "err");
+  });
+})();
+</script>
+</body>
+</html>
