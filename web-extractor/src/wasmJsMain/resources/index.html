@@ -106,6 +106,7 @@
   </div>
 
   <p id="status" class="status">Loading wasm…</p>
+  <p id="proxy-status" class="hint">Proxy: http://localhost:8787</p>
 
   <div class="card">
     <p id="count" class="count" hidden></p>
@@ -114,6 +115,22 @@
   </div>
 </div>
 
+<script>
+// Runs before the wasm bundle loads: ?proxy=<base> overrides the proxy base.
+(function () {
+  try {
+    var value = new URLSearchParams(window.location.search).get("proxy");
+    if (value) window.PROXY_BASE = value.replace(/\/+$/, "");
+  } catch (err) {
+    // Keep the default when the parameter cannot be read.
+  }
+  var shown = window.PROXY_BASE || "http://localhost:8787";
+  var proxyEl = document.getElementById("proxy");
+  if (proxyEl) proxyEl.textContent = shown;
+  var proxyStatusEl = document.getElementById("proxy-status");
+  if (proxyStatusEl) proxyStatusEl.textContent = "Proxy: " + shown;
+})();
+</script>
 <script src="./wx.js"></script>
 <script>
 (function () {
